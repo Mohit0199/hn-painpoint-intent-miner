@@ -1,0 +1,515 @@
+{
+  "name": "HN Pain-Point & Buying-Intent Miner (OpenAI + Google Sheets)",
+  "nodes": [
+    {
+      "id": "trigger-schedule-1",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        240
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 12
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "trigger-manual-1",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        200,
+        420
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "code-config-1",
+      "name": "Workflow Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        320
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [\n  {\n    json: {\n      topics: [\n        'SaaS',\n        'marketing',\n        'automation',\n        'freelance'\n      ],\n      postsPerTopic: 25,\n      minScoreThreshold: 7,\n      nicheContext: 'B2B SaaS, AI automation, digital marketing, and content creation'\n    }\n  }\n];"
+      }
+    },
+    {
+      "id": "gs-read-existing-1",
+      "name": "Read Existing Post IDs",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        680,
+        320
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "resource": "sheet",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Sheet1"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "id": "code-queue-1",
+      "name": "Build Topic Queue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        320
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "mode": "runOnceForAllItems",
+        "jsCode": "const cfg = $('Workflow Config').first().json;\nconst rows = $input.all();\n\nconst existingIds = [];\nfor (const row of rows) {\n  const id = row.json?.['Post ID'] ?? row.json?.postId ?? row.json?.id;\n  if (id && typeof id === 'string' && id.trim()) {\n    existingIds.push(id.trim());\n  }\n}\n\nconst uniqueExisting = Array.from(new Set(existingIds));\n\nreturn (cfg.topics || []).map((topic) => ({\n  json: {\n    topic: String(topic).trim(),\n    postsPerTopic: Number(cfg.postsPerTopic) || 25,\n    minScoreThreshold: Number(cfg.minScoreThreshold) || 7,\n    nicheContext: String(cfg.nicheContext || ''),\n    existingPostIds: uniqueExisting\n  }\n}));"
+      }
+    },
+    {
+      "id": "split-batches-1",
+      "name": "Loop Over Topics",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1160,
+        320
+      ],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "wait-rate-1",
+      "name": "Wait (Rate Limit)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1400,
+        420
+      ],
+      "parameters": {
+        "amount": 1,
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "http-hn-1",
+      "name": "Fetch HN Posts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1640,
+        420
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "GET",
+        "url": "=https://hn.algolia.com/api/v1/search_by_date?query={{ encodeURIComponent($('Loop Over Topics').item.json.topic) }}&tags=(story,ask_hn)&hitsPerPage={{ $('Loop Over Topics').item.json.postsPerTopic }}",
+        "authentication": "none",
+        "options": {
+          "timeout": 15000
+        }
+      }
+    },
+    {
+      "id": "code-filter-1",
+      "name": "Filter & Deduplicate Posts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1880,
+        420
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "mode": "runOnceForAllItems",
+        "jsCode": "const batchMeta = $('Loop Over Topics').item.json;\nconst existingSet = new Set(batchMeta.existingPostIds || []);\nconst raw = $input.first().json;\n\nif (raw?.error || !Array.isArray(raw?.hits)) {\n  return [{ json: { hasPost: false } }];\n}\n\nconst out = [];\nfor (const p of raw.hits) {\n  if (!p || !p.objectID) continue;\n\n  const postId = String(p.objectID).trim();\n  if (existingSet.has(postId)) continue;\n\n  const title = String(p.title || '').trim();\n  const rawBody = String(p.story_text || '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\n  if (title.length < 15) continue;\n\n  const body = rawBody.length > 2500 ? rawBody.slice(0, 2500) + '...' : rawBody;\n  const postUrl = `https://news.ycombinator.com/item?id=${postId}`;\n\n  out.push({\n    json: {\n      hasPost: true,\n      postId,\n      topic: batchMeta.topic,\n      title,\n      body: body || `(Link post: ${p.url || postUrl})`,\n      postUrl,\n      upvotes: Number(p.points || 0),\n      numComments: Number(p.num_comments || 0),\n      createdUtc: p.created_at || new Date().toISOString(),\n      nicheContext: batchMeta.nicheContext,\n      minScoreThreshold: Number(batchMeta.minScoreThreshold) || 7\n    }\n  });\n}\n\nreturn out.length > 0 ? out : [{ json: { hasPost: false } }];"
+      }
+    },
+    {
+      "id": "if-has-post-1",
+      "name": "Has New Posts?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        2020,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-has-post",
+              "leftValue": "={{ $json.hasPost }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "openai-analyze-1",
+      "name": "OpenAI: Score & Extract",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2.3,
+      "position": [
+        2140,
+        420
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "resource": "text",
+        "operation": "response",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "gpt-4o-mini"
+        },
+        "responses": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are an expert B2B growth strategist and viral content researcher. Analyze the Hacker News post for: (1) Buying/Lead Intent (is the author actively seeking a tool, agency, or solution?) and (2) Content Potential (is this a relatable pain point that makes a great short-form video, YouTube video, or LinkedIn post?).\n\nReturn ONLY valid JSON with these exact keys and no markdown fences:\n{\n  \"intent_score\": <integer 1-10>,\n  \"content_score\": <integer 1-10>,\n  \"category\": <\"Lead Opportunity\" | \"Content Idea\" | \"Both\" | \"Ignore\">,\n  \"core_pain_point\": <1 concise sentence summarizing the problem>,\n  \"exact_quote\": <the single strongest verbatim sentence or phrase from the post>,\n  \"suggested_video_hook\": <1 punchy 3-second hook for a video or post>,\n  \"helpful_reply_draft\": <2-3 sentence non-spammy, genuinely helpful comment>\n}"
+            },
+            {
+              "role": "user",
+              "content": "=Target Niche: {{ $json.nicheContext }}\nTopic: {{ $json.topic }}\nTitle: {{ $json.title }}\nBody:\n{{ $json.body }}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "id": "code-parse-ai-1",
+      "name": "Safe JSON Parse & Format",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2380,
+        420
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "mode": "runOnceForEachItem",
+        "jsCode": "const post = $('Filter & Deduplicate Posts').item.json;\nconst res = $input.item.json;\n\nif (res?.error) {\n  return { json: { parseOk: false, error: String(res.error?.message || res.error), 'Post ID': post.postId } };\n}\n\nlet rawText = '';\nif (typeof res?.output_text === 'string') {\n  rawText = res.output_text;\n} else if (Array.isArray(res?.output)) {\n  for (const block of res.output) {\n    if (Array.isArray(block?.content)) {\n      for (const c of block.content) {\n        if (typeof c?.text === 'string') rawText += c.text;\n      }\n    }\n  }\n} else if (typeof res?.text === 'string') {\n  rawText = res.text;\n} else if (typeof res?.message?.content === 'string') {\n  rawText = res.message.content;\n}\n\nconst cleaned = rawText\n  .trim()\n  .replace(/^```json\\s*/i, '')\n  .replace(/^```\\s*/i, '')\n  .replace(/```$/i, '')\n  .trim();\n\ntry {\n  const parsed = JSON.parse(cleaned);\n  const clamp = (n) => Math.max(1, Math.min(10, Math.round(Number(n) || 1)));\n  const intentScore = clamp(parsed.intent_score);\n  const contentScore = clamp(parsed.content_score);\n  const threshold = Number(post.minScoreThreshold) || 7;\n\n  return {\n    json: {\n      parseOk: true,\n      meetsThreshold: intentScore >= threshold || contentScore >= threshold,\n      'Date': new Date().toISOString().slice(0, 10),\n      'Subreddit': post.topic,\n      'Post ID': post.postId,\n      'Category': String(parsed.category || 'Content Idea'),\n      'Intent Score': intentScore,\n      'Content Score': contentScore,\n      'Core Pain Point': String(parsed.core_pain_point || ''),\n      'Exact User Quote': String(parsed.exact_quote || ''),\n      'Suggested Video Hook': String(parsed.suggested_video_hook || ''),\n      'Helpful Reply Draft': String(parsed.helpful_reply_draft || ''),\n      'Post URL': post.postUrl,\n      'Status': 'New'\n    }\n  };\n} catch (err) {\n  return {\n    json: {\n      parseOk: false,\n      meetsThreshold: false,\n      error: err?.message || 'JSON parse failed',\n      'Post ID': post.postId\n    }\n  };\n}"
+      }
+    },
+    {
+      "id": "if-threshold-1",
+      "name": "Meets Score Threshold?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        2620,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-parse-ok",
+              "leftValue": "={{ $json.parseOk }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "cond-threshold",
+              "leftValue": "={{ $json.meetsThreshold }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "gs-upsert-1",
+      "name": "Upsert Winner to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2880,
+        320
+      ],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Sheet1"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "matchingColumns": [
+            "Post ID"
+          ],
+          "value": {}
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Workflow Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Workflow Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Workflow Config": {
+      "main": [
+        [
+          {
+            "node": "Read Existing Post IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Existing Post IDs": {
+      "main": [
+        [
+          {
+            "node": "Build Topic Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Topic Queue": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Topics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Topics": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Wait (Rate Limit)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait (Rate Limit)": {
+      "main": [
+        [
+          {
+            "node": "Fetch HN Posts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch HN Posts": {
+      "main": [
+        [
+          {
+            "node": "Filter & Deduplicate Posts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter & Deduplicate Posts": {
+      "main": [
+        [
+          {
+            "node": "Has New Posts?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has New Posts?": {
+      "main": [
+        [
+          {
+            "node": "OpenAI: Score & Extract",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Loop Over Topics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI: Score & Extract": {
+      "main": [
+        [
+          {
+            "node": "Safe JSON Parse & Format",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safe JSON Parse & Format": {
+      "main": [
+        [
+          {
+            "node": "Meets Score Threshold?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meets Score Threshold?": {
+      "main": [
+        [
+          {
+            "node": "Upsert Winner to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Loop Over Topics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Winner to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Topics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
