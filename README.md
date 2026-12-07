@@ -41,7 +41,7 @@ Create a Google Sheet (tab name: `Sheet1`) with these exact headers in **Row 1**
 
 ## Import & Configure in n8n
 
-1. In n8n, open a workflow → **Import from File** → select `Reddit Pain-Point & Intent Miner.json`.
+1. In n8n, open a workflow → **Import from File** → select `HN Pain-Point & Intent Miner.json`.
 2. Open **Read Existing Post IDs** and **Upsert Winner to Google Sheets**:
    - Connect your **Google Sheets OAuth2** credential.
    - Select your Spreadsheet and `Sheet1`.
